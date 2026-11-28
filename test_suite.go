@@ -195,6 +195,8 @@ func (ts *TestSuite) InitializeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^I send a (POST|PUT|PATCH) request to "([^"]*)" to both services with JSON, as multipart part "([^"]*)" to the reference:?$`, ts.iSendJSONToBothServicesAsMultipartToReference)
 	ctx.Step(`^I send a (POST|PUT|PATCH) request to "([^"]*)" with the file "([^"]*)" as JSON:?$`, ts.iSendAFileAsJSON)
 	ctx.Step(`^I send a (POST|PUT|PATCH) request to "([^"]*)" to both services with the file "([^"]*)", as multipart part "([^"]*)" to the reference:?$`, ts.iSendAFileToBothServicesAsMultipartToReference)
+	ctx.Step(`^I send a (POST|PUT|PATCH) request to "([^"]*)" as multipart:?$`, ts.iSendMultipart)
+	ctx.Step(`^I send a (POST|PUT|PATCH) request to "([^"]*)" to both services as multipart:?$`, ts.iSendMultipartToBothServices)
 	ctx.Step(`^document "([^"]*)" should match in both databases$`, ts.documentShouldMatchInBothDatabases)
 	ctx.Step(`^document "([^"]*)" should match in both databases ignoring:?$`, ts.documentShouldMatchInBothDatabasesIgnoring)
 
@@ -480,6 +482,89 @@ func (ts *TestSuite) Send(method, path string, body []byte) error {
 	return err
 }
 
+// SendAs is Send with the body's content type given (Send sends JSON).
+func (ts *TestSuite) SendAs(method, path string, body []byte, contentType string) error {
+	req, err := ts.newRequest(ts.BaseURL, method, path, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", contentType)
+	if ts.BaseURL != "" {
+		ts.Resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+	} else {
+		if ts.Router == nil {
+			return errors.New("TestSuite needs a Router or a BaseURL")
+		}
+		w := httptest.NewRecorder()
+		ts.Router.ServeHTTP(w, req)
+		ts.Resp = w.Result()
+	}
+	defer ts.Resp.Body.Close()
+	ts.RespBody, err = io.ReadAll(ts.Resp.Body)
+	return err
+}
+
+// multipartForm builds a multipart/form-data body from a table with the
+// columns part, file name, content type and content: a row with a file name
+// is a file part. "{{name}}" in content is replaced from Storage.
+func (ts *TestSuite) multipartForm(table *godog.Table) ([]byte, string, error) {
+	if table == nil || len(table.Rows) < 2 {
+		return nil, "", errors.New("multipart: a table of part | file name | content type | content is needed")
+	}
+	var form bytes.Buffer
+	w := multipart.NewWriter(&form)
+	for _, row := range table.Rows[1:] {
+		if len(row.Cells) < 4 {
+			return nil, "", errors.New("multipart: each row needs part, file name, content type and content")
+		}
+		name, file, ctype, content := row.Cells[0].Value, row.Cells[1].Value, row.Cells[2].Value, ts.substitute(row.Cells[3].Value)
+		header := textproto.MIMEHeader{}
+		if file != "" {
+			header.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, name, file))
+		} else {
+			header.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q`, name))
+		}
+		if ctype != "" {
+			header.Set("Content-Type", ctype)
+		}
+		pw, err := w.CreatePart(header)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, err := pw.Write([]byte(content)); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := w.Close(); err != nil {
+		return nil, "", err
+	}
+	return form.Bytes(), w.FormDataContentType(), nil
+}
+
+func (ts *TestSuite) iSendMultipart(method, path string, table *godog.Table) error {
+	body, ctype, err := ts.multipartForm(table)
+	if err != nil {
+		return err
+	}
+	return ts.SendAs(method, path, body, ctype)
+}
+
+// iSendMultipartToBothServices sends the same multipart body to both, for a
+// port that keeps a reference's multipart route.
+func (ts *TestSuite) iSendMultipartToBothServices(method, path string, table *godog.Table) error {
+	body, ctype, err := ts.multipartForm(table)
+	if err != nil {
+		return err
+	}
+	if err := ts.sendToReference(method, path, body, ctype); err != nil {
+		return err
+	}
+	return ts.SendAs(method, path, body, ctype)
+}
+
 func (ts *TestSuite) newRequest(base, method, path string, body []byte) (*http.Request, error) {
 	var r io.Reader
 	if body != nil {
@@ -659,6 +744,15 @@ func (ts *TestSuite) sendToBoth(method, path string, body []byte) error {
 // sendToBothAs sends refBody to the reference (as refType, when not empty)
 // and body to the service.
 func (ts *TestSuite) sendToBothAs(method, path string, refBody []byte, refType string, body []byte) error {
+	if err := ts.sendToReference(method, path, refBody, refType); err != nil {
+		return err
+	}
+	return ts.Send(method, path, body)
+}
+
+// sendToReference sends body to the reference (as contentType, when not
+// empty) and records its answer for the comparison steps.
+func (ts *TestSuite) sendToReference(method, path string, refBody []byte, refType string) error {
 	if ts.ReferenceURL == "" {
 		return errors.New("no reference service: set ReferenceURL or use \"the reference service is at\"")
 	}
@@ -682,7 +776,7 @@ func (ts *TestSuite) sendToBothAs(method, path string, refBody []byte, refType s
 		return fmt.Errorf("reference: %w", err)
 	}
 	ts.refResp = &parity.Response{Status: resp.StatusCode, Header: resp.Header, Body: answer}
-	return ts.Send(method, path, body)
+	return nil
 }
 
 func (ts *TestSuite) documentShouldMatchInBothDatabases(document string) error {

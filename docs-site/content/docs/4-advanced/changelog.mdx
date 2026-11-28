@@ -41,10 +41,21 @@ All notable changes, new features, architectural improvements, and deprecations 
 #### 4a. `to both services with JSON, as multipart part "<name>" to the reference`
 - Compares a route that now takes JSON with a reference that took the same JSON as one part of a `multipart/form-data` body (e.g. a Spring `@RequestPart` next to a file part). See [Comparing two services](/docs/4-advanced/parity).
 
+#### 4b. Multipart requests: `as multipart` and `to both services as multipart`
+- `I send a POST request to "<path>" as multipart:` and `... to both services as multipart:` build a multipart/form-data body from a table (`part | file name | content type | content`; a row with a file name is a file part) and send it to the service, or the same body to both, for ports that keep a multipart route.
+- `TestSuite.SendAs` sends a body with a given content type.
+
 #### 5. TestSuite **(behaviour change)**
 - Failing assertions now fail their step: `the response status should be` and `the response should contain an item with` used to log through `assert` and return `nil`, so the scenario carried on and reported success.
 - New steps: principals (`I am authenticated as`), headers and cookies, JSON bodies, JSONPath assertions, Extended JSON seeding, snapshots, and comparison with a reference service. `Steps` registers application steps; `Send` and `Lookup` are exported for them.
 - `Paths` makes the feature location configurable; `TestFeatures` fails the test when a scenario fails.
+
+### 🛠 Fixes
+
+#### 1. A response that cannot be marshalled answers 500 **(behaviour change)**
+- The handler wrapper used gin's `c.JSON`, which writes the `200` status before marshalling. A value whose `MarshalJSON` failed reached the client as a `200` with an empty or cut body, and the request was logged as a success.
+- The value is now marshalled first. A failure goes through `SendError` (a `500`, logged at ERROR with the marshal error); a success writes the same bytes and `Content-Type` as `c.JSON`.
+- Cost: the same time per response (≈10.2 µs median for a 50-item list, before and after, `BenchmarkHandlerJSONResponse`), 3 more allocations (+85 B).
 
 ### 🔭 Telemetry
 
