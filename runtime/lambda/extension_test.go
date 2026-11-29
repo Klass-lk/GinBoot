@@ -105,6 +105,7 @@ func withFlusher(t *testing.T, f ginboot.Flusher) {
 func TestExtensionDrainsAfterEachInvocation(t *testing.T) {
 	api := newFakeExtensionsAPI(t, 2)
 	t.Setenv("AWS_LAMBDA_RUNTIME_API", api.host())
+	t.Setenv("GINBOOT_TELEMETRY_FLUSH_INTERVAL", "0")
 
 	var flushes atomic.Int32
 	withFlusher(t, func(context.Context) error {
@@ -296,6 +297,105 @@ func TestFlushTimeoutIsConfigurable(t *testing.T) {
 			t.Setenv("GINBOOT_TELEMETRY_FLUSH_TIMEOUT", tt.value)
 			if got := flushTimeout(); got != tt.want {
 				t.Errorf("flushTimeout() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestExtensionDrainsAtMostOncePerInterval(t *testing.T) {
+	api := newFakeExtensionsAPI(t, 4)
+	t.Setenv("AWS_LAMBDA_RUNTIME_API", api.host())
+	t.Setenv("GINBOOT_TELEMETRY_FLUSH_INTERVAL", "15s")
+
+	var flushes atomic.Int32
+	withFlusher(t, func(context.Context) error {
+		flushes.Add(1)
+		return nil
+	})
+
+	extension := startTelemetryExtension()
+	if extension == nil {
+		t.Fatal("extension should have registered")
+	}
+
+	// Set before the first invocation is signalled, which is what orders it
+	// before the run goroutine's first read.
+	start := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	var clock atomic.Int64
+	clock.Store(start.UnixNano())
+	extension.now = func() time.Time { return time.Unix(0, clock.Load()) }
+
+	api.waitForNextCalls(t, 1)
+
+	// The first invocation in an environment drains, one shortly after does
+	// not, and one past the interval does. An invocation after a long freeze
+	// counts the frozen time, because the buffer aged through it.
+	for _, tt := range []struct {
+		at        time.Duration
+		wantTotal int32
+	}{
+		{0, 1},
+		{2 * time.Second, 1},
+		{16 * time.Second, 2},
+		{10 * time.Minute, 3},
+	} {
+		clock.Store(start.Add(tt.at).UnixNano())
+		extension.invocationComplete()
+		api.waitForNextCalls(t, 1)
+		if got := flushes.Load(); got != tt.wantTotal {
+			t.Fatalf("after invocation at +%v: drained %d times, want %d", tt.at, got, tt.wantTotal)
+		}
+	}
+}
+
+func TestDrainIsDueWhenTheClockStepsBackwards(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	e := &telemetryExtension{flushInterval: 15 * time.Second, now: func() time.Time { return now }}
+
+	if !e.drainDue() {
+		t.Fatal("first invocation should drain")
+	}
+	now = now.Add(-time.Minute)
+	if !e.drainDue() {
+		t.Error("a clock that went backwards should drain rather than hold telemetry")
+	}
+}
+
+func TestShutdownDrainIsBoundedByTheGracePeriod(t *testing.T) {
+	var deadline time.Duration
+	withFlusher(t, func(ctx context.Context) error {
+		d, ok := ctx.Deadline()
+		if !ok {
+			t.Error("shutdown drain should carry a deadline")
+		}
+		deadline = time.Until(d)
+		return nil
+	})
+
+	(&telemetryExtension{}).shutdownDrain()
+
+	if deadline <= 0 || deadline > shutdownDrainBudget {
+		t.Errorf("shutdown drain budget = %v, want within (0, %v]", deadline, shutdownDrainBudget)
+	}
+}
+
+func TestFlushIntervalIsConfigurable(t *testing.T) {
+	for _, tt := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", defaultFlushInterval},
+		{"30s", 30 * time.Second},
+		{"0", 0}, // drain after every invocation
+		{"0s", 0},
+		{"5000", 5 * time.Second}, // bare number reads as milliseconds
+		{"nonsense", defaultFlushInterval},
+		{"-1s", defaultFlushInterval},
+	} {
+		t.Run("GINBOOT_TELEMETRY_FLUSH_INTERVAL="+tt.value, func(t *testing.T) {
+			t.Setenv("GINBOOT_TELEMETRY_FLUSH_INTERVAL", tt.value)
+			if got := flushInterval(); got != tt.want {
+				t.Errorf("flushInterval() = %v, want %v", got, tt.want)
 			}
 		})
 	}

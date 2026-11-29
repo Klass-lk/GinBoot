@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/klass-lk/ginboot"
@@ -40,11 +42,20 @@ import (
 //     extensions, so a drain that takes 200ms is 200ms of billed time on a
 //     handler that ran for two. Watch PostRuntimeExtensionsDuration for the real
 //     figure, and see GINBOOT_TELEMETRY_FLUSH_TIMEOUT to bound it.
+//   - It is not paid on every invocation. A drain is one authenticated round
+//     trip per signal, about half a second to Grafana Cloud measured from the
+//     same region, against handlers that commonly finish in tens of
+//     milliseconds. Paid on every request, that was three quarters of a busy
+//     function's billed time. So an environment drains at most once per
+//     GINBOOT_TELEMETRY_FLUSH_INTERVAL, and invocations in between leave their
+//     telemetry buffered for the next drain.
 //
 // This registers from inside the runtime process, which Lambda calls an internal
 // extension. Internal extensions may register for INVOKE only — asking for
 // SHUTDOWN is rejected — which is why the drain hangs off the invoke event
-// rather than off shutdown.
+// rather than off shutdown. Registering does still earn the runtime a SIGTERM
+// before the environment is reclaimed, and that is where whatever the interval
+// left buffered gets its last chance to leave.
 const (
 	extensionAPIVersion = "2020-01-01"
 	extensionName       = "ginboot-telemetry"
@@ -53,6 +64,18 @@ const (
 	// short enough that a collector that has stopped answering cannot eat the
 	// function's timeout. Override with GINBOOT_TELEMETRY_FLUSH_TIMEOUT.
 	defaultFlushTimeout = 2 * time.Second
+
+	// Matched to the metric reader's export interval, so metrics — which every
+	// drain sends whether or not anything happened — leave no more often than
+	// they would on a server. On a busy function this cuts drains to roughly a
+	// quarter of invocations; at a single request a minute it changes nothing,
+	// because every invocation is already this far apart. Override with
+	// GINBOOT_TELEMETRY_FLUSH_INTERVAL; 0 drains after every invocation.
+	defaultFlushInterval = 15 * time.Second
+
+	// Lambda allows a runtime with only internal extensions 500ms between SIGTERM
+	// and SIGKILL. Leave some of it for the process to be torn down.
+	shutdownDrainBudget = 400 * time.Millisecond
 )
 
 // telemetryExtension drains telemetry in the window Lambda leaves open between
@@ -68,7 +91,15 @@ type telemetryExtension struct {
 	// still leaves its token waiting.
 	handlerDone chan struct{}
 
-	flushTimeout time.Duration
+	flushTimeout  time.Duration
+	flushInterval time.Duration
+
+	// When this environment last drained. Read and written only by the run
+	// goroutine. Wall-clock, not monotonic, deliberately: the interval is about
+	// how long telemetry has sat in the buffer, and a frozen environment's
+	// buffer ages while it is frozen whether or not the monotonic clock moved.
+	lastDrain time.Time
+	now       func() time.Time
 }
 
 // startTelemetryExtension registers with the Extensions API and starts draining.
@@ -89,10 +120,12 @@ func startTelemetryExtension() *telemetryExtension {
 	}
 
 	extension := &telemetryExtension{
-		api:          api,
-		client:       &http.Client{},
-		handlerDone:  make(chan struct{}, 1),
-		flushTimeout: flushTimeout(),
+		api:           api,
+		client:        &http.Client{},
+		handlerDone:   make(chan struct{}, 1),
+		flushTimeout:  flushTimeout(),
+		flushInterval: flushInterval(),
+		now:           func() time.Time { return time.Now().Round(0) },
 	}
 
 	if err := extension.register(); err != nil {
@@ -101,8 +134,61 @@ func startTelemetryExtension() *telemetryExtension {
 		return nil
 	}
 
+	// Only when draining is spaced out: with a drain after every invocation
+	// nothing is left buffered when the environment is reclaimed.
+	if extension.flushInterval > 0 {
+		extension.drainOnSIGTERM()
+	}
+
 	go extension.run()
 	return extension
+}
+
+// drainOnSIGTERM gives telemetry buffered since the last drain a final chance
+// to leave before Lambda reclaims the environment.
+//
+// Best effort by construction: the budget is what Lambda allows between
+// SIGTERM and SIGKILL, which can be shorter than a round trip to the
+// collector. What does not make it is at most one interval's worth from one
+// environment, against a drain on every request to guarantee it.
+//
+// The process is not exited here. Lambda kills it at the end of the grace
+// period regardless, and leaving it running lets any other SIGTERM handler the
+// application installed finish too.
+func (e *telemetryExtension) drainOnSIGTERM() {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM)
+	go func() {
+		<-signals
+		e.shutdownDrain()
+	}()
+}
+
+func (e *telemetryExtension) shutdownDrain() {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownDrainBudget)
+	defer cancel()
+	if err := ginboot.FlushTelemetry(ctx); err != nil {
+		fmt.Printf("[ginboot] telemetry flush on shutdown incomplete: %v\n", err)
+	}
+}
+
+// drainDue reports whether this invocation should drain, and if so records it
+// as the latest drain. Called once per invocation from the run goroutine.
+func (e *telemetryExtension) drainDue() bool {
+	if e.flushInterval <= 0 {
+		return true
+	}
+	now := e.now()
+	// A clock that stepped backwards is treated as due: draining once too often
+	// costs a round trip, while skipping on a bad clock could hold telemetry
+	// until the clock caught up.
+	if e.lastDrain.IsZero() || now.Sub(e.lastDrain) >= e.flushInterval || now.Before(e.lastDrain) {
+		// Recorded at the start, not the end, so a slow drain does not push the
+		// next one further out than the interval says.
+		e.lastDrain = now
+		return true
+	}
+	return false
 }
 
 // invocationComplete tells the extension the handler has finished and its
@@ -191,6 +277,15 @@ func (e *telemetryExtension) awaitHandlerThenFlush() {
 		// phase open on this goroutine.
 	}
 
+	// Skipping is safe for what the handler produced: it stays in the SDK's
+	// buffers and leaves with the next drain. A background export the SDK
+	// started on its own timer may be frozen mid-flight, but the next drain
+	// waits for it, because the processors serialise ForceFlush behind any
+	// export already running.
+	if !e.drainDue() {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), e.flushTimeout)
 	defer cancel()
 
@@ -254,6 +349,22 @@ func flushTimeout() time.Duration {
 		return defaultFlushTimeout
 	}
 	return parsed
+}
+
+func flushInterval() time.Duration {
+	raw := os.Getenv("GINBOOT_TELEMETRY_FLUSH_INTERVAL")
+	if raw == "" {
+		return defaultFlushInterval
+	}
+	if parsed, err := time.ParseDuration(raw); err == nil && parsed >= 0 {
+		return parsed
+	}
+	// Milliseconds for a bare number, as with the flush timeout. Zero is a real
+	// setting here — drain after every invocation — not a parse failure.
+	if millis, err := strconv.Atoi(raw); err == nil && millis >= 0 {
+		return time.Duration(millis) * time.Millisecond
+	}
+	return defaultFlushInterval
 }
 
 func decodeJSON(r io.Reader, v interface{}) error {
